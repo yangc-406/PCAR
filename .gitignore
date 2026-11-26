@@ -1,0 +1,59 @@
+# Local runtime configuration
+config/
+configs/
+config.json
+*config*.json
+*.yaml
+*.yml
+*.toml
+*.ini
+*.cfg
+.env
+.env.*
+
+# Datasets, model weights, checkpoints, and indexes
+data/
+datasets/
+models/
+checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+*.onnx
+
+# Results, logs, and generated comparison runs
+result*/
+outputs/
+comparison_runs/
+run_logs/
+logs/
+*.log
+nohup.out
+
+# Python caches, environments, and package artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.cache/
+.venv/
+venv/
+env/
+*.whl
+*.egg-info/
+build/
+dist/
+
+# Archives, temporary files, and local editor state
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.gz
+*.tmp
+*.bak
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
