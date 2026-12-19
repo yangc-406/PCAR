@@ -1,6 +1,8 @@
-# PCAR
+# PCAR-RAG
 
-This repository currently provides the core inference code of PCAR. The full implementation, including training, preprocessing, and complete reproduction scripts, will be fully released upon paper acceptance.
+This repository provides a reference implementation of the PCAR-RAG retrieval rule in Section 3 of the paper. The code runs inference with a pretrained causal language model and a BM25 index. Complete experiment configurations and reproduction instructions are planned for release upon paper acceptance.
+
+The [earlier GCDT implementation](https://github.com/yangc-406/PCAR/tree/01c39d8b622ebe47cb8611fb312484f403465457) used different attention pooling and entropy smoothing. The two versions can trigger at different positions. The reference implementation has not been benchmarked against the reported scores.
 
 ## Repository Structure
 
@@ -31,19 +33,26 @@ This repository currently provides the core inference code of PCAR. The full imp
 
 ## Method Summary
 
-PCAR scores each generated word by multiplying the standard deviation of its normalized attention distribution by a smoothed second difference of entropy. When the score crosses the configured threshold, PCAR retrieves passages with BM25 and regenerates the continuation using those passages.
+At each step the visible context contains the task input, any passages retrieved so far and the accepted answer prefix. The model proposes a greedy continuation. A second causal forward pass reads the row that **predicts** each candidate token. For a prefix of length `L`, row `L - 1` scores the next token using keys `0` through `L - 1`.
+
+1. **Attention.** Average the final layer's heads and sum the subword weights of each preceding word. The tokenizer's word starters, whitespace, special tokens and punctuation mark boundaries. Divide the word weights by their sum plus $10^{-10}$. Their population standard deviation (divisor $n$) is $D_t$.
+2. **Entropy.** Compute $H_t$ from the full vocabulary logits for the same prediction. The first two trend values are zero. Thereafter, $m_t = 0.9(H_t - 2H_{t-1} + H_{t-2}) + 0.1m_{t-1}$. Function words contribute to this history.
+3. **Decision.** Tag the answer prefix through the candidate with spaCy. The indicator $I_t$ is one for nouns, proper nouns, verbs, adjectives and numerals. Retrieve only if the signed score $D_t m_t I_t$ strictly exceeds the threshold.
+4. **Continuation.** QFS selects the highest-attention content words in the visible context and restores their original order. BM25 returns three passages by default. Accumulate unique passages in retrieval order, discard the candidate and its proposed suffix, and predict again from the accepted prefix. Only accepted tokens advance the entropy history. The same position can request retrieval once.
+
+The data loaders and retrieval setup build on [ETC](https://arxiv.org/abs/2511.09980). The query formulation follows DRAGIN.
 
 ---
 
 ## Installation
 
-We recommend using **Python 3.9**.
+Use Python 3.10 and a Llama-compatible model that exposes full attention weights. The reference environment pins PyTorch 2.2.1 and Transformers 4.44.0.
 
 ```bash
-conda create -n pcar python=3.9
+conda create -n pcar python=3.10
 conda activate pcar
 python -m pip install -r requirements.txt
-python -m spacy download en_core_web_sm
+python -m spacy download en_core_web_sm-3.7.1 --direct
 ```
 
 ---
@@ -186,7 +195,7 @@ Create a local `config/<dataset>/config.json` for each dataset. Git ignores thes
 }
 ```
 
-Set `sample` to `-1` to process the full dataset. Set `thres_abs` to `true` to compare the absolute score with `hallucination_threshold`. The index name must match the one used by `prep_elastic.py`.
+Set `sample` to `-1` to process the full dataset. Keep `thres_abs` false for the signed rule. Setting `check_real_words` to false disables the content-word indicator for ablation. The index name must match the one used by `prep_elastic.py`. Allow enough context space for the demonstrations, accumulated passages and answer.
 
 ---
 

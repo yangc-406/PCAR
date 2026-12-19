@@ -49,7 +49,10 @@ def regenerate_answer(cot, tokenizer, model, case, demo):
     outputs = model.generate(
         input_ids = input_ids, 
         attention_mask = attention_mask, 
-        max_new_tokens = 20)
+        do_sample=False,
+        num_beams=1,
+        num_return_sequences=1,
+        max_new_tokens=20)
     generated_tokens = outputs[:, input_length:]
     text = tokenizer.decode(generated_tokens[0])
     text = cot + text.strip()
@@ -91,7 +94,7 @@ def main():
         ]
 
     metrics = ["EM", "F1", "Precision", "Recall", "Accuracy"]  
-    if "use_counter" not in args or args.use_counter:
+    if getattr(args, "use_counter", True):
         count_list = ["retrieve_count", "generate_count", "hallucinated_count", "token_count", "sentence_count"]
         metrics += count_list
     value = [[] for _ in range(len(metrics))]
@@ -128,7 +131,7 @@ def main():
         if em_ret["correct"]:
             total_correct += 1  
 
-        if "use_counter" not in args or args.use_counter:
+        if getattr(args, "use_counter", True):
             for i, k in enumerate(count_list):
                 value[i+5].append(rd[k])
         

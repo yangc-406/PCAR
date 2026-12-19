@@ -1,11 +1,12 @@
 import os
 import json
 import argparse
+import torch
 from tqdm import tqdm
 from copy import copy
 import logging
 from data import StrategyQA, WikiMultiHopQA, HotpotQA, IIRC, BIOASQ, PubmedQA
-from generate import *
+from generate import PCARRAG
 
 logging.basicConfig(level=logging.INFO) 
 logger = logging.getLogger(__name__)
@@ -16,16 +17,17 @@ def get_args():
     parser.add_argument("-c", "--config_path", type=str, required=True)
     args = parser.parse_args()
     config_path = args.config_path
-    if not os.path.isabs(config_path):
+    if not os.path.isabs(config_path) and not os.path.isfile(config_path):
         script_dir = os.path.dirname(os.path.abspath(__file__))
         config_path = os.path.join(script_dir, "config", config_path, "config.json")
     with open(config_path, "r") as f:
         args = json.load(f)
     args = argparse.Namespace(**args)
     args.config_path = config_path
-    if "shuffle" not in args:
+    args.method = "PCAR-RAG"
+    if not hasattr(args, "shuffle"):
         args.shuffle = False
-    if "use_counter" not in args:
+    if not hasattr(args, "use_counter"):
         args.use_counter = True
     return args
 
@@ -45,8 +47,6 @@ def main():
     logger.info(f"output dir: {args.output_dir}")
     with open(os.path.join(args.output_dir, "config.json"), "w") as f:
         json.dump(args.__dict__, f, indent=4)
-
-    output_file = open(os.path.join(args.output_dir, "output.txt"), "w")
 
     # load data
     if args.dataset == "strategyqa":
@@ -70,22 +70,18 @@ def main():
     if args.sample != -1:
         samples = min(len(data), args.sample)
         data = data.select(range(samples))
-    model = ETC(args)
+    model = PCARRAG(args)
 
     logger.info("start inference")
-    for i in tqdm(range(len(data))):
-        last_counter = copy(model.counter) 
-        entry = data[i] 
-        pred =  model.inference(entry["question"], entry["demo"], entry["case"])
-        pred = pred.strip()
-        ret = {
-            # "qid": entry["qid"], 
-            "qid": entry.get("qid", i), 
-            "prediction": pred,
-        }
-        if args.use_counter:
-            ret.update(model.counter.calc(last_counter)) 
-        output_file.write(json.dumps(ret)+"\n") 
+    with open(os.path.join(args.output_dir, "output.txt"), "w", encoding="utf-8", buffering=1) as output:
+        for i in tqdm(range(len(data))):
+            last_counter = copy(model.counter)
+            entry = data[i]
+            pred = model.inference(entry["question"], entry["demo"], entry["case"])
+            ret = {"qid": entry.get("qid", i), "prediction": pred.strip()}
+            if args.use_counter:
+                ret.update(model.counter.calc(last_counter))
+            output.write(json.dumps(ret) + "\n")
     
 
 if __name__ == "__main__":
