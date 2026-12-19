@@ -2,7 +2,7 @@
 
 This repository provides a reference implementation of the PCAR-RAG retrieval rule in Section 3 of the paper. The code runs inference with a pretrained causal language model and a BM25 index. Complete experiment configurations and reproduction instructions are planned for release upon paper acceptance.
 
-The [earlier GCDT implementation](https://github.com/yangc-406/PCAR/tree/01c39d8b622ebe47cb8611fb312484f403465457) used different attention pooling and entropy smoothing. The two versions can trigger at different positions. The reference implementation has not been benchmarked against the reported scores.
+The [earlier GCDT implementation](https://github.com/yangc-406/PCAR/tree/01c39d8b622ebe47cb8611fb312484f403465457) used different attention pooling and entropy smoothing. The two versions can trigger at different positions.
 
 ## Repository Structure
 
