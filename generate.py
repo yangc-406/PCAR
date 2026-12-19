@@ -18,21 +18,13 @@ import string
 import spacy
 import torch
 from torch import Tensor
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM,AutoTokenizer
 from transformers import PreTrainedModel 
 from retriever import BM25
 import os
 import json
 import numpy as np
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
-
-try:
-    from vllm import LLM, SamplingParams
-    VLLM_AVAILABLE = True
-except ImportError:
-    LLM = None
-    SamplingParams = None
-    VLLM_AVAILABLE = False
 
 class OOMError(Exception):
     """标记 OOM 降级的自定义异常，携带已生成的部分文本"""
@@ -41,9 +33,7 @@ class OOMError(Exception):
         super().__init__(f"OOM with partial text length={len(partial_text)}")
 
 
-# Intermediate generation diagnostics are intentionally disabled.  Keep the
-# final generated text visible; main.py's tqdm progress bar remains unchanged.
-DEBUG = False
+DEBUG = True
 FLAG = True
 
 logging.basicConfig(level=logging.INFO)
@@ -129,83 +119,15 @@ class GeneratorOutput:
 class Generator:
     def __init__(
         self,
-        model_name_or_path: str,
-        use_vllm: bool = True,
-        vllm_gpu_memory_utilization: float = 0.32,
-        vllm_max_model_len: int = 2048,
-        vllm_dtype: str = "float16",
-        vllm_enforce_eager: bool = True,
-        vllm_max_num_seqs: int = 1,
-        hf_dtype: str = "float32",
-        generation_do_sample: bool = True,
-        generation_temperature: float = 0.6,
-        generation_top_p: float = 0.9,
-        generation_seed: int = 0,
+        model_name_or_path: str
     ):
-        if use_vllm and not VLLM_AVAILABLE:
-            raise ImportError(
-                "use_vllm=true, but vLLM is not installed. "
-                "Install requirements.txt before running the experiment."
-            )
-        self.use_vllm = use_vllm
-        self.generation_do_sample = generation_do_sample
-        self.generation_temperature = generation_temperature
-        self.generation_top_p = generation_top_p
-        self.generation_seed = generation_seed
-        self.generation_call_index = 0
         logger.info(f"Loading model from {model_name_or_path}")
+        # self.tokenizer = AutoTokenizer.from_pretrained(model_name_or_path)
         self.tokenizer = AutoTokenizer.from_pretrained(model_name_or_path, use_fast=False)
-
-        if self.use_vllm:
-            logger.info(
-                "Loading vLLM engine: gpu_memory_utilization=%s, max_model_len=%s",
-                vllm_gpu_memory_utilization,
-                vllm_max_model_len,
-            )
-            self.vllm_engine = LLM(
-                model=model_name_or_path,
-                tokenizer=model_name_or_path,
-                tensor_parallel_size=1,
-                dtype=vllm_dtype,
-                gpu_memory_utilization=vllm_gpu_memory_utilization,
-                max_model_len=vllm_max_model_len,
-                enforce_eager=vllm_enforce_eager,
-                max_num_seqs=vllm_max_num_seqs,
-                trust_remote_code=False,
-            )
-        else:
-            self.vllm_engine = None
-
-        logger.info("Loading HuggingFace signal model for attention/logit extraction...")
-        hf_torch_dtype = {
-            "float32": torch.float32,
-            "float": torch.float32,
-            "fp32": torch.float32,
-            "float16": torch.float16,
-            "half": torch.float16,
-            "fp16": torch.float16,
-            "bfloat16": torch.bfloat16,
-            "bf16": torch.bfloat16,
-        }.get(str(hf_dtype).lower())
-        if hf_torch_dtype is None:
-            raise ValueError(f"Unsupported hf_dtype: {hf_dtype}")
-        self.model = AutoModelForCausalLM.from_pretrained(
-            model_name_or_path,
-            device_map="balanced",
-            torch_dtype=hf_torch_dtype,
-            attn_implementation="eager",
-        )
+        logger.info("Tokenizer loaded, now loading model weights...") 
+        self.model = AutoModelForCausalLM.from_pretrained(model_name_or_path, device_map="balanced")
         self.model: PreTrainedModel
         logger.info(f"device = {self.model.device}")
-        if torch.cuda.is_available():
-            free_bytes, total_bytes = torch.cuda.mem_get_info()
-            gib = 1024 ** 3
-            logger.info(
-                "GPU memory after model loading: used=%.2f GiB, free=%.2f GiB, total=%.2f GiB",
-                (total_bytes - free_bytes) / gib,
-                free_bytes / gib,
-                total_bytes / gib,
-            )
         self.space_token = "Ġ" if "llama-3" in model_name_or_path.lower() else "▁"
         self.tokenizer.pad_token = self.tokenizer.eos_token 
         self.tokens_cannot_merged = {
@@ -213,112 +135,16 @@ class Generator:
             for ch in string.whitespace + string.punctuation
         } | {self.space_token, self.tokenizer.bos_token, self.tokenizer.eos_token}
 
-    def _next_generation_seed(self):
-        seed = self.generation_seed + self.generation_call_index
-        self.generation_call_index += 1
-        return seed
-
-    def _hf_generation_kwargs(self):
-        kwargs = {"do_sample": self.generation_do_sample}
-        if self.generation_do_sample:
-            kwargs.update(
-                temperature=self.generation_temperature,
-                top_p=self.generation_top_p,
-            )
-        return kwargs
-
-    def _forward_with_last_attention(self, sequences):
-        """只保留 Llama 最后一层注意力，避免 FP32 下缓存全部 32 层。"""
-        attention_module = self.model.model.layers[-1].self_attn
-        captured = {}
-
-        def force_last_attention(module, args, kwargs):
-            kwargs["output_attentions"] = True
-            return args, kwargs
-
-        def capture_last_attention(module, args, kwargs, output):
-            captured["attention"] = output[1]
-
-        pre_handle = attention_module.register_forward_pre_hook(
-            force_last_attention, with_kwargs=True
-        )
-        post_handle = attention_module.register_forward_hook(
-            capture_last_attention, with_kwargs=True
-        )
-        try:
-            model_output = self.model(
-                sequences,
-                output_attentions=False,
-                use_cache=False,
-            )
-        finally:
-            pre_handle.remove()
-            post_handle.remove()
-
-        attention = captured.get("attention")
-        if attention is None:
-            raise RuntimeError("Failed to capture the last-layer attention tensor")
-        return model_output, attention
-
-    def _vllm_generate(
-        self,
-        prompt: str,
-        max_new_tokens: int,
-        prompt_token_ids=None,
-    ):
-        seed = self._next_generation_seed()
-        sampling_params = SamplingParams(
-            temperature=(
-                self.generation_temperature if self.generation_do_sample else 0.0
-            ),
-            top_p=self.generation_top_p if self.generation_do_sample else 1.0,
-            max_tokens=max_new_tokens,
-            stop=["\n"],
-            seed=seed,
-        )
-        # Supplying token IDs keeps vLLM generation aligned with the original
-        # block-wise tokenization used later by the HuggingFace signal pass.
-        prompts = (
-            [{"prompt_token_ids": list(prompt_token_ids)}]
-            if prompt_token_ids is not None
-            else [prompt]
-        )
-        request_output = self.vllm_engine.generate(
-            prompts, sampling_params=sampling_params, use_tqdm=False
-        )[0]
-        output = request_output.outputs[0]
-        token_ids = list(output.token_ids)
-        stop_reason = getattr(output, "stop_reason", None)
-        ended = (
-            stop_reason == self.tokenizer.eos_token_id
-            or (bool(token_ids) and token_ids[-1] == self.tokenizer.eos_token_id)
-        )
-        return token_ids, output.text, ended
-
     def simply_generate(
         self,
         input_text: str,
         max_length: int
     ) -> Tuple[bool, str]:
-        if self.use_vllm:
-            prompt_ids = self.tokenizer.encode(input_text)
-            output_ids, decoded_text, ended = self._vllm_generate(
-                input_text, max_length, prompt_token_ids=prompt_ids
-            )
-            if not output_ids or not decoded_text.strip():
-                logger.info("generate '' in simply_generate()!")
-                return True, ""
-            return ended, decoded_text
-
         input_ids = self.tokenizer.encode(input_text, return_tensors="pt").to(self.model.device)
         input_length = input_ids.shape[1]
-        seed = self._next_generation_seed()
-        torch.manual_seed(seed)
-        torch.cuda.manual_seed_all(seed)
         output_ids = self.model.generate(
             input_ids=input_ids,
             max_new_tokens=max_length,
-            **self._hf_generation_kwargs(),
         )[0, input_length:]
         
         decoded_text = self.tokenizer.decode(output_ids)
@@ -383,41 +209,24 @@ class Generator:
         input_ids = torch.tensor([self.tokenizer.convert_tokens_to_ids(input_tokens)], device=self.model.device)
         input_len_tokens = len(input_tokens)
 
-        if self.use_vllm:
-            prompt = "".join(input_texts)
-            new_token_ids_list, decoded_text, vllm_ended = self._vllm_generate(
-                prompt,
-                max_length,
-                prompt_token_ids=input_ids[0].tolist(),
-            )
-            new_token_ids = torch.tensor(
-                new_token_ids_list, dtype=torch.long, device=self.model.device
-            )
-            sequences = torch.cat([input_ids, new_token_ids.unsqueeze(0)], dim=1)
-        else:
-            seed = self._next_generation_seed()
-            torch.manual_seed(seed)
-            torch.cuda.manual_seed_all(seed)
-            outputs = self.model.generate(
-                input_ids=input_ids,
-                max_new_tokens=max_length,
-                return_dict_in_generate=True,
-                output_scores=True,
-                **self._hf_generation_kwargs(),
-            )
-            new_token_ids = outputs.sequences[0, input_len_tokens:]
-            decoded_text = self.tokenizer.decode(new_token_ids)
-            vllm_ended = False
-            sequences = outputs.sequences
-        if DEBUG:
-            print("len_tokens:", len(new_token_ids))
+        outputs = self.model.generate(
+            input_ids=input_ids,
+            max_new_tokens=max_length,
+            return_dict_in_generate=True,
+            output_scores=True, 
+        )
+
+        new_token_ids = outputs.sequences[0, input_len_tokens:]
+        print("len_tokens:",len(new_token_ids))
         
+        decoded_text = self.tokenizer.decode(new_token_ids)
         if "\n" in decoded_text:
             newline_idx = decoded_text.index("\n")
             decoded_text = decoded_text[:newline_idx]
             new_token_ids = self.tokenizer.encode(decoded_text, add_special_tokens=False)
             new_token_ids = torch.tensor(new_token_ids, device=self.model.device)
-            sequences = torch.cat([input_ids, new_token_ids.unsqueeze(0)], dim=1)
+            outputs.scores = outputs.scores[:len(new_token_ids)]
+            outputs.sequences = torch.cat([input_ids, new_token_ids.unsqueeze(0)], dim=1)
         
         tokens = self.tokenizer.convert_ids_to_tokens(new_token_ids)
         
@@ -437,12 +246,9 @@ class Generator:
                 full_attention=None,
                 attention_to_context=None,
             )
-        has_eos_token = tokens[-1] == self.tokenizer.eos_token
-        ended = vllm_ended or has_eos_token
-        if has_eos_token:
+        ended = (tokens[-1] == self.tokenizer.eos_token)
+        if ended:
             tokens = tokens[:-1]
-            new_token_ids = new_token_ids[:-1]
-            sequences = torch.cat([input_ids, new_token_ids.unsqueeze(0)], dim=1)
         text = self.tokenizer.convert_tokens_to_string(tokens)
         range_ = self.merge_tokens(tokens)
         new_block = Block(text=text, tokens=tokens, range_=range_)
@@ -453,15 +259,11 @@ class Generator:
         # ========== 关键修改：保存完整注意力矩阵 ==========
         # 使用 no_grad 减少显存占用
         with torch.no_grad():
-            model_output, last_layer_attention = self._forward_with_last_attention(
-                sequences
-            )
+            model_output = self.model(outputs.sequences, output_attentions=True)
             
             # 完整的注意力矩阵（最后一层）
             # 形状: (num_heads, new_len_tokens, total_len_tokens)
-            full_attention_raw = last_layer_attention[0][
-                :, -new_block.len_tokens:, :
-            ]
+            full_attention_raw = model_output.attentions[-1][0][:, -new_block.len_tokens:, :]
             
             # 立即移到 CPU 并转为 numpy，释放 GPU 内存
             full_attention = full_attention_raw.cpu()
@@ -490,20 +292,14 @@ class Generator:
             atten_to_new = atten[:, -new_block.len_words:] 
             atten_to_new /= atten.sum(dim=-1,keepdim=True) + 1e-10 
             max_atten, _ = atten_to_new.max(dim=1)
-
-            # logits[t] predicts token[t+1]; generated tokens start at input_len_tokens.
-            generated_logits = model_output.logits[
-                0, input_len_tokens - 1 : sequences.shape[1] - 1, :
-            ]
         
         # 释放 model_output 和 GPU 张量
-        del model_output, last_layer_attention, full_attention_raw, attention_to_context_gpu
+        del model_output, full_attention_raw, attention_to_context_gpu
         torch.cuda.empty_cache()
 
-        probs = generated_logits.softmax(dim=-1)
-        token_entropies = (-probs * torch.log(probs + 1e-10)).sum(dim=-1)
-        entropies = torch.stack([token_entropies[l:r].max() for l, r in range_])
-        del generated_logits, probs, token_entropies
+        probs = torch.stack(outputs.scores).softmax(dim=-1) 
+        entropies = (-probs * torch.log(probs + 1e-10)).sum(dim=-1) 
+        entropies = torch.stack([entropies[l:r, 0].max() for l, r in range_])
 
         func_words=[]   
         doc = nlp(new_block.text)
@@ -687,8 +483,7 @@ def flush_attention_cache(qid: str, output_dir: str):
     
     # 清除缓存
     del _attention_meta_cache[qid]
-    if DEBUG:
-        print(f"Saved attention data for {qid} ({len(meta['steps'])} steps)")
+    print(f"Saved attention data for {qid} ({len(meta['steps'])} steps)")
 
 
 
@@ -748,24 +543,7 @@ class ETC:
     def __init__(self, args):
         for k, v in args.__dict__.items():
             setattr(self, k, v)
-        self.generator = Generator(
-            model_name_or_path=self.model_name_or_path,
-            use_vllm=getattr(self, "use_vllm", True),
-            vllm_gpu_memory_utilization=getattr(
-                self, "vllm_gpu_memory_utilization", 0.32
-            ),
-            vllm_max_model_len=getattr(self, "vllm_max_model_len", 2048),
-            vllm_dtype=getattr(self, "vllm_dtype", "float16"),
-            vllm_enforce_eager=getattr(self, "vllm_enforce_eager", True),
-            vllm_max_num_seqs=getattr(self, "vllm_max_num_seqs", 1),
-            hf_dtype=getattr(self, "hf_dtype", "float32"),
-            generation_do_sample=getattr(self, "generation_do_sample", True),
-            generation_temperature=getattr(
-                self, "generation_temperature", 0.6
-            ),
-            generation_top_p=getattr(self, "generation_top_p", 0.9),
-            generation_seed=getattr(self, "generation_seed", 0),
-        )
+        self.generator = Generator(self.model_name_or_path)
         self.tokenizer = self.generator.tokenizer
         self.model = self.generator.model
         self.model: PreTrainedModel
@@ -810,8 +588,7 @@ class ETC:
                 for t in range(0,sid):
                     len_sent -= word_counts[t]
                 word_counts[sid] = len_sent 
-            if DEBUG:
-                print("Current sentence length:", word_counts[sid])
+            print("Current sentence length:",word_counts[sid])
             index_sent = 0
             for j in range(0, sid): 
                 index_sent += word_counts[j]
@@ -881,8 +658,7 @@ class ETC:
             word = self.tokenizer.convert_tokens_to_string(outputs.merged_blocks.tokens[tl:tr])
             question_words.append(word)
 
-        if DEBUG:
-            print("question", " ".join(question_words))
+        print("question", " ".join(question_words))
 
         text_st = ques_en + outputs.blocks[3].len_words
         text_en = text_st + outputs.blocks[4].len_words + check_info.curr_st
@@ -890,10 +666,9 @@ class ETC:
         ques_atten = outputs.atten[check_info.curr_st:check_info.curr_en, ques_st:ques_en]
         text_atten = outputs.atten[check_info.curr_st:check_info.curr_en, text_st:text_en]
 
-        if DEBUG:
-            print("ques_atten.shape:", ques_atten.shape)
-            print("text_atten.shape:", text_atten.shape)
-            print(check_info.curr_thres.shape)
+        print("ques_atten.shape:",ques_atten.shape)
+        print("text_atten.shape:",text_atten.shape)
+        print(check_info.curr_thres.shape)
         
         ques_atten = ques_atten[check_info.curr_thres, :].sum(dim=0)
         text_atten = text_atten[check_info.curr_thres, :].sum(dim=0)
@@ -943,10 +718,11 @@ class ETC:
                 logger.warning(f"OOM in generate()! Partial text len={len(text)}")
                 torch.cuda.empty_cache()
                 raise OOMError(text)
-            if not outputs.empty and self.use_counter:
-                self.counter.add_generate(outputs.new_text, self.generator.tokenizer)
-            if DEBUG and not outputs.empty:
-                print("Initial generation of new text", outputs.new_text, sep="\n")
+            if DEBUG:
+                if outputs.empty==False :
+                    print("Initial generation of new text", outputs.new_text, sep="\n")
+                    if self.use_counter == True:
+                        self.counter.add_generate(outputs.new_text, self.generator.tokenizer)
             if outputs.empty == True:
                 if DEBUG:
                     print("If only blank characters are detected, the generation process will be interrupted.")
@@ -975,8 +751,7 @@ class ETC:
                 prompt = demo
                 prompt += "\nContext:\n"
                 for i, doc in enumerate(docs):
-                    if DEBUG:
-                        print(f"doc{i}:{doc}")
+                    print(f"doc{i}:{doc}")
                     prompt += f"[{i+1}] {doc}\n"
                 prompt += "Answer in the same format as before.\n"
                 for i in [1, 2, 3]:
@@ -1015,6 +790,6 @@ class ETC:
             if old_len >= len(text):
                 logger.info("old_len >= len(text) !")
                 break
-        print("Currently generated text", text, sep="\n")
-        print("finished", text, sep="\n")
+        if DEBUG:
+            print("finished", text, sep="\n")
         return text

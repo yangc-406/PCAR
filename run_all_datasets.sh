@@ -31,7 +31,7 @@ echo "Project: $SCRIPT_DIR"
 echo "Python:  $PYTHON_BIN"
 
 for dataset in "${DATASETS[@]}"; do
-    config="$SCRIPT_DIR/config/llama2-7b-chat-hf/$dataset/config.json"
+    config="$SCRIPT_DIR/config/$dataset/config.json"
     log_file="$LOG_DIR/${RUN_STAMP}_${dataset}.log"
 
     if [[ ! -f "$config" ]]; then
@@ -41,13 +41,13 @@ for dataset in "${DATASETS[@]}"; do
 
     # main.py chooses the first unused numeric child of output_dir.
     # Calculate the same path before inference so only this run is evaluated.
-    run_dir="$($PYTHON_BIN - "$config" <<'PY'
+    run_dir="$("$PYTHON_BIN" - "$config" <<'PY'
 import json
 import os
 import sys
 
 with open(sys.argv[1], "r", encoding="utf-8") as f:
-    output_root = os.path.abspath(os.path.expanduser(json.load(f)["output_dir"]))
+    output_root = os.path.abspath(json.load(f)["output_dir"])
 
 existing = set(os.listdir(output_root)) if os.path.isdir(output_root) else set()
 for index in range(10000):

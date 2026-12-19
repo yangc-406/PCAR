@@ -1,5 +1,4 @@
-
-## Overview
+# PCAR
 
 This repository currently provides the core inference code of PCAR. The full implementation, including training, preprocessing, and complete reproduction scripts, will be fully released upon paper acceptance.
 
@@ -8,30 +7,31 @@ This repository currently provides the core inference code of PCAR. The full imp
 ```text
 .
 ├── README.md
-├── config.json
 ├── data.py
 ├── evaluate_.py
 ├── generate.py
 ├── main.py
 ├── prep_elastic.py
-└── retriever.py
+├── requirements.txt
+├── retriever.py
+└── run_all_datasets.sh
 ```
 
 ### File Description
 
-- `main.py`: main entry for GCDT inference
+- `main.py`: run PCAR inference with Hugging Face Transformers
 - `retriever.py`: retrieval utilities
 - `prep_elastic.py`: build the Elasticsearch index for Wikipedia passages
 - `generate.py`: generation-related utilities
 - `data.py`: dataset loading and preprocessing
 - `evaluate_.py`: evaluation script
-- `config.json`: example runtime configuration
+- `run_all_datasets.sh`: run inference and evaluation for four datasets
 
 ---
 
 ## Method Summary
 
-
+PCAR scores each generated word by multiplying the standard deviation of its normalized attention distribution by a smoothed second difference of entropy. When the score crosses the configured threshold, PCAR retrieves passages with BM25 and regenerates the continuation using those passages.
 
 ---
 
@@ -40,9 +40,9 @@ This repository currently provides the core inference code of PCAR. The full imp
 We recommend using **Python 3.9**.
 
 ```bash
-conda create -n etc python=3.9
-conda activate etc
-pip install torch==2.1.1 transformers==4.30.2(if llama3,transformers==4.44.0) beir==1.0.1
+conda create -n pcar python=3.9
+conda activate pcar
+python -m pip install -r requirements.txt
 python -m spacy download en_core_web_sm
 ```
 
@@ -71,9 +71,12 @@ tar zxvf elasticsearch-7.17.9.tar.gz
 rm elasticsearch-7.17.9.tar.gz
 cd elasticsearch-7.17.9
 nohup bin/elasticsearch &
+cd ../..
 ```
 
 ### 3. Build the Wikipedia Index
+
+Wait for Elasticsearch to start. This command deletes and recreates the named index. Choose an unused index name if you need to keep an existing index.
 
 ```bash
 python prep_elastic.py --data_path data/dpr/psgs_w100.tsv --index_name wiki
@@ -83,7 +86,7 @@ python prep_elastic.py --data_path data/dpr/psgs_w100.tsv --index_name wiki
 
 ## Datasets
 
-ETC is evaluated on the following QA benchmarks:
+The data loaders support six QA benchmarks.
 
 - **2WikiMultihopQA**
 - **HotpotQA**
@@ -99,7 +102,7 @@ ETC is evaluated on the following QA benchmarks:
 Download the dataset manually from its official repository, then unzip it and move the folder to:
 
 ```text
-data/2wikimultihopqa
+data/2wiki
 ```
 
 Reference download link:
@@ -159,52 +162,54 @@ wget -O data/pubmedQA/test_set.json \
 
 ## Configuration
 
-Main runtime options are specified in `config.json`.
+Create a local `config/<dataset>/config.json` for each dataset. Git ignores these files. For a one-question check, save the example below as `config/hotpotqa/config.json` and point `model_name_or_path` to your model. The values illustrate the file format and do not specify benchmark settings.
 
-### Important Arguments
+```json
+{
+    "model_name_or_path": "./models/llama2-chat-hf",
+    "dataset": "hotpotqa",
+    "data_path": "./data/hotpotqa",
+    "fewshot": 6,
+    "sample": 1,
+    "shuffle": false,
+    "generate_max_length": 128,
+    "query_formulation": "real_words",
+    "retrieve_keep_top_k": 35,
+    "output_dir": "./result/hotpotqa",
+    "retriever": "BM25",
+    "es_index_name": "wiki",
+    "retrieve_topk": 3,
+    "hallucination_threshold": 0.01,
+    "check_real_words": true,
+    "use_counter": true,
+    "thres_abs": false
+}
+```
 
-| Argument | Description | Example |
-|---|---|---|
-| `model_name_or_path` | Hugging Face model path | `meta-llama/Llama-2-13b-chat` |
-| `dataset` | Dataset name | `2wikimultihopqa`, `hotpotqa`, `iirc`, `strategyqa` |
-| `data_path` | Dataset directory | `../data/2wikimultihopqa` |
-| `fewshot` | Number of few-shot examples | `6` |
-| `sample` | Number of sampled questions. `-1` means all data | `1000` |
-| `shuffle` | Whether to shuffle the dataset | `true`, `false` |
-| `generate_max_length` | Maximum generated query length | `64` |
-| `query_formulation` | Retrieval query generation strategy | `direct`, `real_words`, `current`, `last_sentence` |
-| `retrieve_keep_top_k` | Number of reserved tokens for query construction | `35` |
-| `output_dir` | Output directory for results | `../result/2wikimultihopqa_llama2_13b` |
-| `retriever` | Retriever type | `BM25`, `SGPT` |
-| `es_index_name` | Elasticsearch index name | `wiki` |
+Set `sample` to `-1` to process the full dataset. Set `thres_abs` to `true` to compare the absolute score with `hallucination_threshold`. The index name must match the one used by `prep_elastic.py`.
 
 ---
 
 ## Quick Start
 
-After preparing the retriever and datasets:
+From the repository root, pass a dataset name or an absolute path to a JSON file.
 
 ```bash
-python main.py -c config.json
+python main.py -c hotpotqa
 ```
 
-You can also run with another config file:
+Alternatively, prepare local configs for `hotpotqa`, `2wiki`, `iirc` and `strategyqa`, then run inference and evaluation for all four.
 
 ```bash
-python main.py -c path_to_config_file
+bash run_all_datasets.sh
 ```
 
 ---
 
 ## Evaluation
 
-Run the evaluation script with:
+For a single run, pass the numbered directory printed by `main.py`. Each run stores its own `config.json` and `output.txt`. The evaluator writes `details.txt` and `result.tsv` in that directory.
 
 ```bash
-python evaluate_.py
+python evaluate_.py --dir ./result/hotpotqa/0
 ```
-
----
-
-## Citation
-

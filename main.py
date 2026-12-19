@@ -16,32 +16,16 @@ def get_args():
     parser.add_argument("-c", "--config_path", type=str, required=True)
     args = parser.parse_args()
     config_path = args.config_path
-    if os.path.isdir(config_path):
-        config_path = os.path.join(config_path, "config.json")
-    elif not os.path.isabs(config_path):
+    if not os.path.isabs(config_path):
         script_dir = os.path.dirname(os.path.abspath(__file__))
-        nested_config_path = os.path.join(
-            script_dir,
-            "config",
-            "llama2-7b-chat-hf",
-            config_path,
-            "config.json",
-        )
-        legacy_config_path = os.path.join(
-            script_dir, "config", config_path, "config.json"
-        )
-        config_path = (
-            nested_config_path
-            if os.path.isfile(nested_config_path)
-            else legacy_config_path
-        )
+        config_path = os.path.join(script_dir, "config", config_path, "config.json")
     with open(config_path, "r") as f:
         args = json.load(f)
     args = argparse.Namespace(**args)
     args.config_path = config_path
-    if not hasattr(args, "shuffle"):
+    if "shuffle" not in args:
         args.shuffle = False
-    if not hasattr(args, "use_counter"):
+    if "use_counter" not in args:
         args.use_counter = True
     return args
 
